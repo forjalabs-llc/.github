@@ -25,8 +25,30 @@ These defaults do not add CI or branch protection to other repositories. Configu
 
 ## Organization-wide Claude review
 
-`.github/workflows/claude-review.yml` is the shared pull-request review workflow. It runs in a fresh Actions job for each PR update, cancels stale reviews, and requires Claude's complete summary to name the exact head commit. It reviews code and applicable `CLAUDE.md` instructions; it does not replace each project's tests or build checks.
+`.github/workflows/claude-review.yml` is the shared reusable pull-request review. It runs in a fresh Actions job for each PR update, cancels stale reviews, and requires Claude's complete summary to name the exact head commit. It reviews code and applicable `CLAUDE.md` instructions; it does not replace each project's tests or build checks. The workflow loads its check scripts from this repository's `main` branch after Claude runs, so a pull request cannot alter the check that judges it.
 
-An organization owner must add this file as a required workflow in an organization ruleset targeting the default branches of active code repositories. The current target set is `mequeda`, `automation-starter`, `appstore-linear-sync`, `nexo`, `forjalabs-web`, `PediaInfo`, `fl-drive-in-spanish`, `cleaner`, `shopify`, `duousa`, `forjalabs-tienda`, `nexomcp`, and `forjalabs-campana`. Exclude this shared configuration repository, archived repositories, the `forja-rescate-2026-12` recovery snapshot, and the historical `mequeda-legal` redirects.
+The organization is on GitHub Team, which does not support organization-level required workflows. Each active code repository therefore needs a caller workflow that runs on `pull_request` events (`opened`, `synchronize`, `ready_for_review`, `reopened`) and calls this reusable workflow. It must pass only the review secret:
 
-The organization must provide `CLAUDE_CODE_OAUTH_TOKEN` as an Actions secret to the target repositories and as a Dependabot secret for dependency-update PRs. Actions billing must be enabled. Dependabot is explicitly allowed by the workflow; fork PRs without the secret cannot be reviewed by this workflow.
+```yaml
+name: Claude review
+
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review, reopened]
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  id-token: write
+
+jobs:
+  review:
+    uses: forjalabs-llc/.github/.github/workflows/claude-review.yml@main
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+```
+
+The current target set is `mequeda`, `automation-starter`, `appstore-linear-sync`, `nexo`, `forjalabs-web`, `PediaInfo`, `fl-drive-in-spanish`, `cleaner`, `shopify`, `duousa`, `forjalabs-tienda`, `nexomcp`, and `forjalabs-campana`. Exclude archived repositories, the `forja-rescate-2026-12` recovery snapshot, and the historical `mequeda-legal` redirects.
+
+The organization must provide `CLAUDE_CODE_OAUTH_TOKEN` as an Actions secret to the target repositories and as a Dependabot secret for dependency-update PRs. Actions billing must be enabled. Dependabot is explicitly allowed by the shared workflow. GitHub withholds secrets from fork PRs, so this required review will fail closed for those PRs rather than claim they were reviewed. Pinning the caller to `@main` lets reviewed updates in this repository propagate to all callers. After at least one successful run, add the exact resulting Claude status check to the organization ruleset for the default branches.
