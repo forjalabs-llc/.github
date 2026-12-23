@@ -2,6 +2,7 @@
 set -euo pipefail
 
 BOT_LOGIN='claude[bot]'
+REVIEW_WORKFLOW='.github/workflows/claude-review.yml'
 
 fail() {
     echo "::error::$1"
@@ -9,6 +10,13 @@ fail() {
         printf '### Claude review: FAILED\n\n%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
     fi
     exit 1
+}
+
+notice() {
+    echo "::notice::$1"
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+        printf '### Claude review: skipped\n\n%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+    fi
 }
 
 [ -n "${REPO:-}" ] || fail "REPO is empty: cannot look for Claude's review."
@@ -31,7 +39,33 @@ if ! counts="$(jq -rs --arg bot "$BOT_LOGIN" --arg since "$SINCE" --arg sha "$HE
 fi
 read -r summaries count <<< "$counts"
 
+# Claude's GitHub App refuses to run when the caller workflow is missing from the
+# default branch or differs from it. That skip leaves no execution file and no
+# review comment. Passing only in that case unblocks workflow rollout PRs without
+# treating a normal code PR as reviewed.
+claude_did_not_run() {
+    [ -z "${EXECUTION_FILE:-}" ] || [ ! -f "${EXECUTION_FILE}" ]
+}
+
+pr_changes_review_workflow() {
+    local files changed
+    if ! files="$(gh api --paginate "repos/${REPO}/pulls/${PR}/files?per_page=100")"; then
+        fail "Could not read the files of pull request #${PR}, so the review check cannot tell whether Claude was blocked by a workflow change."
+    fi
+    if ! changed="$(jq -rs --arg path "$REVIEW_WORKFLOW" '
+            [ .[][] | .filename, (.previous_filename // empty) ]
+            | index($path) != null
+            | tostring' <<< "$files")"; then
+        fail "Could not read the files of pull request #${PR}: GitHub did not answer with a list of files."
+    fi
+    [ "$changed" = "true" ]
+}
+
 if [ "${summaries:-0}" -lt 1 ]; then
+    if claude_did_not_run && pr_changes_review_workflow; then
+        notice "Claude did not review this pull request because it adds or changes ${REVIEW_WORKFLOW}. The Claude GitHub App only runs a workflow that already exists on the default branch with identical content. This check is neutral for that case; review the rest of the pull request by hand. After the workflow lands on the default branch, later pull requests are reviewed as usual."
+        exit 0
+    fi
     fail "Claude did not review this pull request: no comment from ${BOT_LOGIN} since ${SINCE} names commit ${HEAD_SHA}."
 fi
 

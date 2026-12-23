@@ -20,25 +20,44 @@ Archivos: 3 cambiados, 3 revisados, 0 binarios sin revisar.
 
 Resultado: Sin hallazgos.`;
 
-function runCheck(comments, { started = since, head = sha } = {}) {
+function runCheck(comments, {
+    started = since,
+    head = sha,
+    files = [{ filename: 'src/app.js' }],
+    executionFile,
+} = {}) {
     const directory = mkdtempSync(join(tmpdir(), 'claude-review-'));
     try {
-        const fixture = join(directory, 'comments.json');
-        writeFileSync(fixture, JSON.stringify(comments));
+        const commentsFixture = join(directory, 'comments.json');
+        const filesFixture = join(directory, 'files.json');
+        writeFileSync(commentsFixture, JSON.stringify(comments));
+        writeFileSync(filesFixture, JSON.stringify(files));
         const fakeGh = join(directory, 'gh');
-        writeFileSync(fakeGh, `#!/usr/bin/env bash\ncat "${fixture}"\n`);
+        writeFileSync(fakeGh, `#!/usr/bin/env bash
+if [[ "$*" == *"/pulls/"*"/files"* ]]; then
+  cat "${filesFixture}"
+else
+  cat "${commentsFixture}"
+fi
+`);
         chmodSync(fakeGh, 0o755);
+        const env = {
+            ...process.env,
+            PATH: `${directory}:${process.env.PATH}`,
+            REPO: 'forjalabs-llc/example',
+            PR: '12',
+            SINCE: started,
+            HEAD_SHA: head,
+            GH_TOKEN: 'test-token',
+        };
+        if (executionFile !== undefined) {
+            env.EXECUTION_FILE = executionFile;
+        } else {
+            delete env.EXECUTION_FILE;
+        }
         const run = spawnSync('bash', [check], {
             encoding: 'utf8',
-            env: {
-                ...process.env,
-                PATH: `${directory}:${process.env.PATH}`,
-                REPO: 'forjalabs-llc/example',
-                PR: '12',
-                SINCE: started,
-                HEAD_SHA: head,
-                GH_TOKEN: 'test-token',
-            },
+            env,
         });
         return { status: run.status, output: run.stdout + run.stderr };
     } finally {
@@ -78,14 +97,39 @@ test('result output omits Claude tool inputs and outputs', () => {
     }
 });
 
+test('check stays strict for code pull requests and is neutral only when Claude cannot validate a workflow change', () => {
+    const workflowFiles = [{ filename: '.github/workflows/claude-review.yml' }];
+    const renamedWorkflow = [{ filename: 'docs/old.yml', previous_filename: '.github/workflows/claude-review.yml' }];
+    const skipped = runCheck([], { files: workflowFiles });
+    assert.equal(skipped.status, 0);
+    assert.match(skipped.output, /adds or changes \.github\/workflows\/claude-review\.yml/);
+    assert.equal(runCheck([], { files: renamedWorkflow }).status, 0);
+    assert.equal(runCheck([claudeComment(summary)], { files: workflowFiles }).status, 0);
+    assert.notEqual(runCheck([]).status, 0);
+    const directory = mkdtempSync(join(tmpdir(), 'claude-review-ran-'));
+    try {
+        const executionFile = join(directory, 'execution.json');
+        writeFileSync(executionFile, '[]');
+        assert.notEqual(runCheck([], { files: workflowFiles, executionFile }).status, 0);
+    } finally {
+        rmSync(directory, { recursive: true, force: true });
+    }
+    assert.notEqual(runCheck([claudeComment(summary.replace('Revisión completa: sí', 'Revisión completa: no'))], {
+        files: workflowFiles,
+    }).status, 0);
+});
+
 test('workflow loads shared check scripts after Claude and requires the review secret', () => {
     const source = readFileSync(workflow, 'utf8');
     assert.match(source, /workflow_call:/);
     assert.match(source, /CLAUDE_CODE_OAUTH_TOKEN:\s*\n\s+required: true/);
     assert.match(source, /allowed_bots: 'dependabot\[bot\]'/);
+    assert.match(source, /Read,Grep,Glob/);
+    assert.doesNotMatch(source, /allowedTools[^'\n]*\b(Write|Edit)\b/);
     assert.match(source, /repository: forjalabs-llc\/\.github/);
     assert.match(source, /ref: main/);
     assert.match(source, /sparse-checkout: \.github\/scripts/);
+    assert.match(source, /EXECUTION_FILE: \$\{\{ steps\.claude\.outputs\.execution_file \}\}/);
     assert.match(source, /if: \$\{\{ always\(\) \}\}/);
     assert.match(source, /if: \$\{\{ !cancelled\(\) \}\}/);
     assert.ok(source.indexOf('id: claude') < source.indexOf('Fetch trusted review checks'));
