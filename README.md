@@ -25,7 +25,9 @@ These defaults do not add CI or branch protection to other repositories. Configu
 
 ## Organization-wide Claude review
 
-`.github/workflows/claude-review.yml` is the shared reusable pull-request review. It runs in a fresh Actions job for each PR update, cancels stale reviews, and requires Claude's complete summary to name the exact head commit. It reviews code and applicable `CLAUDE.md` instructions; it does not replace each project's tests or build checks. The workflow loads its check scripts from this repository's `main` branch after Claude runs, so a pull request cannot alter the check that judges it.
+`.github/workflows/claude-review.yml` is the shared reusable pull-request review. It runs in a fresh Actions job for each PR update, cancels stale reviews, and requires Claude's complete summary to name the exact head commit. It reviews code and applicable `CLAUDE.md` instructions; it does not replace each project's tests or build checks. The workflow loads its check scripts from this repository's `main` branch after Claude runs, so a pull request cannot alter the check that judges it. Claude may read files with `Read`, `Grep`, and `Glob` when a diff is too long; write tools and unrestricted shell commands stay disallowed. A generated file or lock file counts as reviewed when its diff matches the source or manifest change that produced it. Documentation and tests are still reviewed.
+
+A pull request that adds or changes the caller `.github/workflows/claude-review.yml` cannot be reviewed by Claude: the GitHub App only runs a workflow that already exists on the default branch with identical content. In that case the check passes with a neutral notice, because Claude never started. Normal code pull requests still fail when Claude leaves no complete review. Review workflow-changing pull requests by hand.
 
 The organization is on GitHub Team, which does not support organization-level required workflows. Each active code repository therefore needs a caller workflow that runs on `pull_request` events (`opened`, `synchronize`, `ready_for_review`, `reopened`) and calls this reusable workflow. It must pass only the review secret:
 
