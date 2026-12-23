@@ -72,10 +72,12 @@ jobs:
                  for the list of changed files, and the same command without --name-only for the changes.
               Count the changed files, and how many of them are binary (images and the like), which you cannot
               review. If the diff comes back cut or saved to a file because it is long, read all of it. For any
-              changed file whose diff you did not fully read, read that file with Read, or with Grep when you only
-              need the changed lines. The working directory holds the pull request merged into its base. Use Glob
-              to find CLAUDE.md files. A file you did not read counts as not reviewed. Do not skip docs/, tests, or
-              generated files because the pull request is large.
+              human-authored changed file whose diff you did not fully read, read that file with Read, or with Grep
+              when you only need the changed lines. For a generated, bundled, minified, or lock file whose diff you
+              did not fully read, follow step 3 instead of reading it line by line. The working directory holds the
+              pull request merged into its base. Use Glob to find CLAUDE.md files. A human-authored file you did not
+              read counts as not reviewed. Do not skip docs/, tests, or generated files because the pull request is
+              large.
               If headRefOid is not the HEAD COMMIT above, the pull request changed after this review started: go
               on, and say so in the summary comment as step 8 describes.
 
@@ -86,19 +88,23 @@ jobs:
             3. Review every changed file that is not binary, twice: once for bugs in the code the pull request adds
                or changes, and once for compliance with the applicable CLAUDE.md files. Keep in mind the title and
                description, which say what the author intended. Documentation and tests are changed files: read them
-               like any other non-binary file.
+               like any other human-authored non-binary file.
 
-               A generated file or a lock file counts as read when you read its diff, or the file if the diff was
-               cut, and check that the change matches the source or manifest change that produced it. Confirm that
-               new keys, symbols, or dependency entries from the source change are present, and that the generated
-               or lock file did not change without that source change. Do not skip those files, and do not treat a
-               glance at the filename as a review.
+               For a generated, bundled, or minified file, or a lock file (for example a minified .js bundle such as
+               FinanceDomain.js, package-lock.json, or a generated localization or code file): do not attempt to read
+               a minified bundle or a large lock file line by line. Verify that the pull request also changes the
+               corresponding source or manifest file, and spot-check with Grep, or with the diff header or stat, that
+               the expected new symbols, keys, or dependency entries are present. Confirm that the generated,
+               minified, or lock file did not change without that source or manifest change. Once that check is done,
+               the file counts as reviewed and must not cause Revisión completa: no. Do not skip those files, and do
+               not treat a glance at the filename as a review.
 
                A review you do yourself, without subagents, is complete. Subagents are only a way to split the work:
                when the pull request changes more than 15 files, or its diff does not fit in one read, and you have a
                tool to launch subagents, give each one a group of files, the title and the description, and ask it
                for a list of issues with file, line and reason. Without such a tool, read the files in batches
-               yourself. Either way, every file must be read.
+               yourself. Either way, every human-authored non-binary file must be read. Generated, bundled, minified,
+               and lock files count as reviewed when you check them as this step describes.
 
             4. Flag only high-signal, actionable issues introduced by this pull request:
                - the code will not compile or parse (syntax or type errors, missing imports, unresolved references);
@@ -130,10 +136,11 @@ jobs:
 
                Commit revisado: ${{ github.event.pull_request.head.sha }}
 
-               Revisión completa: <"sí" only if you read every changed file that is not binary, including docs,
-               tests, generated files and lock files as step 3 describes, read the applicable CLAUDE.md files, and
-               confirmed every issue you report; otherwise "no". Not using subagents does not make a review
-               incomplete>
+               Revisión completa: <"sí" only if you read every human-authored changed file that is not binary,
+               including docs and tests, reviewed generated, bundled, minified, and lock files as step 3 describes,
+               read the applicable CLAUDE.md files, and confirmed every issue you report; otherwise "no". A
+               generated, bundled, minified, or lock file that you checked as step 3 describes counts as reviewed
+               and does not make the review incomplete. Not using subagents does not make a review incomplete>
 
                Archivos: <changed files> cambiados, <files read> revisados, <binary files> binarios sin revisar.
 

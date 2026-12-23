@@ -126,6 +126,13 @@ test('workflow loads shared check scripts after Claude and requires the review s
     assert.match(source, /allowed_bots: 'dependabot\[bot\]'/);
     assert.match(source, /Read,Grep,Glob/);
     assert.doesNotMatch(source, /allowedTools[^'\n]*\b(Write|Edit)\b/);
+    assert.match(source, /do not attempt to read\s+a minified bundle or a large lock file line by line/);
+    assert.match(source, /spot-check with Grep, or with the diff header or stat/);
+    assert.match(source, /the file counts as reviewed and must not cause Revisión completa: no/);
+    assert.match(source, /every human-authored non-binary file must be read/);
+    assert.match(source, /including docs and tests, reviewed generated, bundled, minified, and lock files as step 3 describes/);
+    assert.match(source, /does not make the review incomplete/);
+    assert.match(source, /Documentation and tests are changed files: read them/);
     assert.match(source, /repository: forjalabs-llc\/\.github/);
     assert.match(source, /ref: main/);
     assert.match(source, /sparse-checkout: \.github\/scripts/);
