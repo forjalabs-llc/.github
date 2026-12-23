@@ -22,3 +22,11 @@ GitHub uses these contribution guidelines, support instructions, security policy
 - [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md): review checklist.
 
 These defaults do not add CI or branch protection to other repositories. Configure those per project. Choose an appropriate license for each new project before distributing it.
+
+## Organization-wide Claude review
+
+`.github/workflows/claude-review.yml` is the shared pull-request review workflow. It runs in a fresh Actions job for each PR update, cancels stale reviews, and requires Claude's complete summary to name the exact head commit. It reviews code and applicable `CLAUDE.md` instructions; it does not replace each project's tests or build checks.
+
+An organization owner must add this file as a required workflow in an organization ruleset targeting the default branches of active code repositories. The current target set is `mequeda`, `automation-starter`, `appstore-linear-sync`, `nexo`, `forjalabs-web`, `PediaInfo`, `fl-drive-in-spanish`, `cleaner`, `shopify`, `duousa`, `forjalabs-tienda`, `nexomcp`, and `forjalabs-campana`. Exclude this shared configuration repository, archived repositories, the `forja-rescate-2026-12` recovery snapshot, and the historical `mequeda-legal` redirects.
+
+The organization must provide `CLAUDE_CODE_OAUTH_TOKEN` as an Actions secret to the target repositories and as a Dependabot secret for dependency-update PRs. Actions billing must be enabled. Dependabot is explicitly allowed by the workflow; fork PRs without the secret cannot be reviewed by this workflow.
