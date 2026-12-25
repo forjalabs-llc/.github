@@ -75,6 +75,7 @@ test('check passes only for a complete Claude summary for this commit and run', 
     assert.notEqual(runCheck([claudeComment(summary.replace(sha, '2222222222222222222222222222222222222222'))]).status, 0);
     assert.notEqual(runCheck([claudeComment(summary.replace('Revisión completa: sí', 'Revisión completa: no'))]).status, 0);
     assert.notEqual(runCheck([{ ...claudeComment(summary), user: { login: 'other[bot]' } }]).status, 0);
+    assert.notEqual(runCheck([claudeComment(summary.replace('Resultado: Sin hallazgos.', 'Resultado: 1 hallazgo:\n- src/app.js:10 bug'))]).status, 0);
 });
 
 test('result output omits Claude tool inputs and outputs', () => {
@@ -122,7 +123,7 @@ test('check stays strict for code pull requests and is neutral only when Claude 
 test('workflow loads shared check scripts after Claude and requires the review secret', () => {
     const source = readFileSync(workflow, 'utf8');
     assert.match(source, /workflow_call:/);
-    assert.match(source, /CLAUDE_CODE_OAUTH_TOKEN:\s*\n\s+required: true/);
+    assert.match(source, /CLAUDE_CODE_OAUTH_TOKEN:\s*\n\s+required: false/);
     assert.match(source, /allowed_bots: 'dependabot\[bot\]'/);
     assert.match(source, /Read,Grep,Glob/);
     assert.doesNotMatch(source, /allowedTools[^'\n]*\b(Write|Edit)\b/);
@@ -137,8 +138,8 @@ test('workflow loads shared check scripts after Claude and requires the review s
     assert.match(source, /ref: main/);
     assert.match(source, /sparse-checkout: \.github\/scripts/);
     assert.match(source, /EXECUTION_FILE: \$\{\{ steps\.claude\.outputs\.execution_file \}\}/);
-    assert.match(source, /if: \$\{\{ always\(\) \}\}/);
-    assert.match(source, /if: \$\{\{ !cancelled\(\) \}\}/);
+    assert.match(source, /if: \$\{\{ always\(\) && steps\.token_check\.outputs\.available == 'true' \}\}/);
+    assert.match(source, /if: \$\{\{ !cancelled\(\) && steps\.token_check\.outputs\.available == 'true' \}\}/);
     assert.ok(source.indexOf('id: claude') < source.indexOf('Fetch trusted review checks'));
     assert.ok(source.indexOf('Fail when Claude left no review') > source.indexOf('Show what Claude answered'));
 });

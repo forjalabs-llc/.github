@@ -34,10 +34,11 @@ if ! counts="$(jq -rs --arg bot "$BOT_LOGIN" --arg since "$SINCE" --arg sha "$HE
           | select(.created_at >= $since)
           | (.body // "")
           | select(contains($sha)) ]
-        | "\(length) \(map(select(test("(^|\n)Revisión completa: sí[ .\r]*(\n|$)"))) | length)"' <<< "$pages")"; then
+        | [ ., map(select(test("(^|\n)Revisión completa: sí[ .\r]*(\n|$)"))) ]
+        | "\(.[0] | length) \(.[1] | length) \((.[1] | last // "") | test("(^|\n)Resultado: Sin hallazgos[.][ .\r]*(\n|$)") | if . then 1 else 0 end)"' <<< "$pages")"; then
     fail "Could not read the comments of pull request #${PR}: GitHub did not answer with a list of comments."
 fi
-read -r summaries count <<< "$counts"
+read -r summaries count clean <<< "$counts"
 
 # Claude's GitHub App refuses to run when the caller workflow is missing from the
 # default branch or differs from it. That skip leaves no execution file and no
@@ -71,6 +72,10 @@ fi
 
 if [ "${count:-0}" -lt 1 ]; then
     fail "Claude's review is incomplete: its summary for commit ${HEAD_SHA} does not say Revisión completa: sí."
+fi
+
+if [ "${clean:-0}" -lt 1 ]; then
+    fail "Claude reported findings in its review summary for commit ${HEAD_SHA}: resolve them before merging."
 fi
 
 echo "Claude left ${count} complete review summary comment(s) for commit ${HEAD_SHA} since ${SINCE}."
