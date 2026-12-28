@@ -143,3 +143,21 @@ test('workflow loads shared check scripts after Claude and requires the review s
     assert.ok(source.indexOf('id: claude') < source.indexOf('Fetch trusted review checks'));
     assert.ok(source.indexOf('Fail when Claude left no review') > source.indexOf('Show what Claude answered'));
 });
+
+// FOR-235 (28-dic-2026): in a large pull request Claude split the review among subagents, they ran in the background
+// and the turn ended with «sigo esperando a los subagentes»: no summary comment, twice in a row (mequeda#358).
+test('workflow makes Claude wait for its subagents before the turn can end', () => {
+    const source = readFileSync(workflow, 'utf8');
+    // Claude Code waits for subagents instead of moving them to the background.
+    const settings = source.match(/^\s+settings: '(.*)'$/m);
+    assert.ok(settings, 'the action gets a settings input');
+    assert.equal(JSON.parse(settings[1]).env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS, '1');
+    // And the prompt says so, with what to do when one does not report.
+    assert.match(source, /Wait for every subagent's report in this same turn; never run one in the\s+background/);
+    assert.match(source, /Do not end your turn while a subagent has not reported, nor before the summary comment of step 8/);
+    assert.match(source, /If a subagent does not report, read its files yourself/);
+    // The strict parts stay: the list of tools and the check that fails without a review.
+    assert.match(source, /Read,Grep,Glob/);
+    assert.match(source, /Fail when Claude left no review/);
+    assert.doesNotMatch(source, /hard allowlist/, 'the list pre-approves tools, it does not remove the others');
+});
