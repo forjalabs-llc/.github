@@ -9,6 +9,7 @@ const check = '.github/scripts/claude-review-check.sh';
 const resultScript = '.github/scripts/claude-review-result.sh';
 const workflow = '.github/workflows/claude-review.yml';
 const sha = '1111111111111111111111111111111111111111';
+const patch = '@@ -1,2 +1,3 @@\n const a = 1;\n+const b = 2;\n const c = 3;';
 const since = '2026-12-19T17:20:00Z';
 const summary = `## Revisión de Claude
 
@@ -23,8 +24,10 @@ Resultado: Sin hallazgos.`;
 function runCheck(comments, {
     started = since,
     head = sha,
-    files = [{ filename: 'src/app.js' }],
+    files = [{ filename: 'src/app.js', status: 'modified', additions: 1, deletions: 0, patch }],
     executionFile,
+    // With a comment Claude did run: by default it read the whole diff.
+    record = comments.length > 0 ? [toolResult(`diff --git a/src/app.js b/src/app.js\n${patch}`)] : undefined,
 } = {}) {
     const directory = mkdtempSync(join(tmpdir(), 'claude-review-'));
     try {
@@ -35,7 +38,7 @@ function runCheck(comments, {
         const fakeGh = join(directory, 'gh');
         writeFileSync(fakeGh, `#!/usr/bin/env bash
 if [[ "$*" == *"/pulls/"*"/files"* ]]; then
-  cat "${filesFixture}"
+  if [[ "$*" == *--slurp* ]]; then echo "[$(cat "${filesFixture}")]"; else cat "${filesFixture}"; fi
 else
   cat "${commentsFixture}"
 fi
@@ -52,6 +55,9 @@ fi
         };
         if (executionFile !== undefined) {
             env.EXECUTION_FILE = executionFile;
+        } else if (record !== undefined) {
+            env.EXECUTION_FILE = join(directory, 'record.json');
+            writeFileSync(env.EXECUTION_FILE, JSON.stringify(record));
         } else {
             delete env.EXECUTION_FILE;
         }
@@ -63,6 +69,14 @@ fi
     } finally {
         rmSync(directory, { recursive: true, force: true });
     }
+}
+
+function toolUse(id, name, input) {
+    return { type: 'assistant', message: { content: [{ type: 'tool_use', id, name, input }] } };
+}
+
+function toolResult(content, id = 'diff', extra = {}) {
+    return { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content }] }, ...extra };
 }
 
 function claudeComment(body, createdAt = '2026-12-19T17:25:00Z') {
@@ -160,4 +174,63 @@ test('workflow makes Claude wait for its subagents before the turn can end', () 
     assert.match(source, /Read,Grep,Glob/);
     assert.match(source, /Fail when Claude left no review/);
     assert.doesNotMatch(source, /hard allowlist/, 'the list pre-approves tools, it does not remove the others');
+});
+
+// FOR-273 (31-dic-2026): in mequeda#322 the summary said «Revisión completa: sí» with 10 of 29 files read.
+test('a complete summary is not enough: the record must show that every changed line was read', () => {
+    const comment = [claudeComment(summary)];
+    const lines = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => `const v${from + i} = ${from + i};`);
+    const body = lines(1, 80).map((line) => `+${line}`).join('\n');
+    const long = { filename: 'src/long.js', status: 'added', additions: 80, deletions: 0, patch: `@@ -0,0 +1,80 @@\n${body}` };
+    const files = [{ filename: 'src/app.js', status: 'modified', additions: 1, deletions: 0, patch }, long];
+    const appDiff = `diff --git a/src/app.js b/src/app.js\nindex 1..2 100644\n--- a/src/app.js\n+++ b/src/app.js\n${patch}`;
+    const longDiff = `diff --git a/src/long.js b/src/long.js\nnew file mode 100644\n--- /dev/null\n+++ b/src/long.js\n${long.patch}`;
+    const numbered = (from, to) => lines(from, to).map((line, i) => `    ${from + i}\t${line}`).join('\n');
+    const read = (id, path, from, to) => [toolUse(id, 'Read', { file_path: path }), toolResult(numbered(from, to), id)];
+    const result = (record) => runCheck(comment, { files, record });
+
+    assert.equal(result([toolResult(`${appDiff}\n${longDiff}`)]).status, 0);
+    const onlyOne = result([toolResult(appDiff)]);
+    assert.notEqual(onlyOne.status, 0);
+    assert.match(onlyOne.output, /1 of 2 files: src\/long\.js \(80 changed lines unread\)/);
+    // A diff that arrives cut proves only what arrived.
+    const cut = result([toolResult(`${appDiff}\n${longDiff.split('\n').slice(0, 35).join('\n')}\n... [2000 characters truncated] ...`)]);
+    assert.notEqual(cut.status, 0);
+    assert.match(cut.output, /src\/long\.js \(50 changed lines unread\)/);
+    // The rest can be read with Read, in parts, also by a subagent.
+    const root = '/work/repo/src/long.js';
+    assert.equal(result([toolResult(appDiff), ...read('r1', root, 1, 40), ...read('r2', root, 41, 80)]).status, 0);
+    assert.notEqual(result([toolResult(appDiff), ...read('r1', root, 1, 40)]).status, 0);
+    assert.equal(result([toolResult(appDiff), toolResult(longDiff, 'x', { parent_tool_use_id: 'agent' })]).status, 0);
+    // Another file with the same name, a list of names or a summary prove nothing.
+    assert.notEqual(result([toolResult(appDiff), ...read('r1', '/work/repo/other/src/long.js.bak', 1, 80)]).status, 0);
+    assert.notEqual(result([toolResult(appDiff), toolResult('src/app.js\nsrc/long.js\n src/long.js | 80 ++++')]).status, 0);
+    // A long diff saved to a file and read from there, in parts.
+    const saved = `${appDiff}\n${longDiff}`.split('\n').map((line, i) => `${i + 1}\t${line}`);
+    const parts = [toolUse('s1', 'Read', { file_path: '/tmp/tool-results/a.txt' }), toolResult(saved.slice(0, 30).join('\n'), 's1'),
+        toolUse('s2', 'Read', { file_path: '/tmp/tool-results/a.txt' }), toolResult(saved.slice(30).join('\n'), 's2')];
+    assert.equal(result(parts).status, 0);
+    assert.notEqual(result(parts.slice(0, 2)).status, 0);
+});
+
+test('without a record there is no proof, and files nobody reads by hand do not count', () => {
+    const comment = [claudeComment(summary)];
+    assert.notEqual(runCheck(comment, { record: [] }).status, 0);
+    assert.notEqual(runCheck(comment, { executionFile: '/does/not/exist.json' }).status, 0);
+    const files = [
+        { filename: 'package-lock.json', status: 'modified', additions: 900, deletions: 3, patch: '@@ -1 +1 @@\n-a\n+b' },
+        { filename: 'ios/Resources/FinanceDomain.js', status: 'modified', additions: 5, deletions: 5 },
+        { filename: 'web/bundle.js', status: 'modified', additions: 1, deletions: 0, patch: `@@ -0,0 +1 @@\n+${'x'.repeat(6000)}` },
+        { filename: 'docs/shot.png', status: 'added', additions: 0, deletions: 0 },
+        { filename: 'src/old.js', status: 'removed', additions: 0, deletions: 40, patch: '@@ -1 +0,0 @@\n-a' },
+        { filename: 'src/moved.js', status: 'renamed', additions: 0, deletions: 0 },
+    ];
+    assert.equal(runCheck(comment, { files, record: [toolResult('ok')] }).status, 0);
+    // A long file without a patch is not bundled code: it has to be read.
+    const huge = [{ filename: 'docs/plan.md', status: 'added', additions: 3000, deletions: 0 }];
+    assert.notEqual(runCheck(comment, { files: huge, record: [toolResult('ok')] }).status, 0);
+    // Only deletions: they are in the diff, not in the file.
+    const gone = [{ filename: 'src/app.js', status: 'modified', additions: 0, deletions: 1, patch: '@@ -1,2 +1 @@\n const a = 1;\n-check();' }];
+    assert.notEqual(runCheck(comment, { files: gone, record: [toolResult('ok')] }).status, 0);
+    assert.equal(runCheck(comment, { files: gone, record: [toolResult(`diff --git a/src/app.js b/src/app.js\n${gone[0].patch}`)] }).status, 0);
 });

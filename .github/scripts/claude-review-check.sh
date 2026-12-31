@@ -78,6 +78,17 @@ if [ "${clean:-0}" -lt 1 ]; then
     fail "Claude reported findings in its review summary for commit ${HEAD_SHA}: resolve them before merging."
 fi
 
+# Until here everything is what Claude says it did. This is what the record shows it did.
+proof="$(mktemp -d)"
+trap 'rm -rf "$proof"' EXIT
+if ! gh api --paginate --slurp "repos/${REPO}/pulls/${PR}/files?per_page=100" > "$proof/files.json"; then
+    fail "Could not read the files of pull request #${PR}, so there is no proof that Claude read them."
+fi
+if ! coverage="$(python3 "$(dirname "$0")/claude-review-coverage.py" "$proof/files.json" "${EXECUTION_FILE:-}")"; then
+    fail "${coverage:-There is no proof of what Claude read.} Its summary for commit ${HEAD_SHA} says the review is complete. Run the review again."
+fi
+echo "$coverage"
+
 echo "Claude left ${count} complete review summary comment(s) for commit ${HEAD_SHA} since ${SINCE}."
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     printf '### Claude review: comment found\n\n%s summary comment(s) from %s for commit %s.\n' \

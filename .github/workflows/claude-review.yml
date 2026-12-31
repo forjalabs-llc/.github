@@ -93,6 +93,9 @@ jobs:
               pull request merged into its base. Use Glob to find CLAUDE.md files. A human-authored file you did not
               read counts as not reviewed. Do not skip docs/, tests, or generated files because the pull request is
               large.
+              After you finish, a script compares the record of this session with the changed lines. A human-authored
+              line that never came back to you, or to a subagent, in the output of `gh pr diff` or of Read makes the
+              check fail, whatever the summary says. Filtering the diff with Grep does not count as reading it.
               If headRefOid is not the HEAD COMMIT above, the pull request changed after this review started: go
               on, and say so in the summary comment as step 8 describes.
 
