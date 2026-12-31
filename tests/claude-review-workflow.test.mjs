@@ -297,7 +297,15 @@ test('only files that nobody can read are left out', () => {
     // Code with a NUL byte: Git calls it binary and shows nothing.
     const binary = (path) => `diff --git a/${path} b/${path}\nindex 1..2 100644\nBinary files a/${path} and b/${path} differ`;
     assert.match(unread(binary('src/auth.ts'), [toolResult(binary('src/auth.ts'))]), /src\/auth\.ts \(1 changed.*Git takes for binary/);
+    for (const path of ['Dockerfile', 'App/App.entitlements', 'es.lproj/Localizable.strings', 'web/index.html']) {
+        assert.match(unread(binary(path), [toolResult('ok')]), /Git takes for binary/, path);
+    }
     assert.equal(unread(binary('docs/shot.png'), [toolResult('ok')]), 'read');
+    assert.match(runCheck([claudeComment(summary)], { diff: binary('docs/notes.bin'), record: [toolResult('ok')] }).output, /Not compared.*docs\/notes\.bin \(binary\)/);
+    // Removing a huge line of code hides nothing, and a log is not code.
+    assert.equal(unread(giant('src/a.ts').replace(/^\+("a".*)$/m, '-$1').replace('+1,3 @@', '+1,2 @@').replace('-0,0', '-1,1'), [toolResult(giant('src/a.ts').replace(/^\+("a".*)$/m, '-$1').replace('+1,3 @@', '+1,2 @@').replace('-0,0', '-1,1'))]), 'read');
+    assert.equal(unread(giant('docs/run.log'), [toolResult(giant('docs/run.log').replace(/x{1000,}/, 'x'.repeat(1990)))]), 'read');
+    assert.match(unread(giant('web/index.html'), [toolResult(giant('web/index.html').replace(/x{1000,}/, 'x'.repeat(1990)))]), /write it so that it can/);
     // Git quotes a path with accents.
     const accents = added('X', lines).replaceAll('b/X', '"b/docs/revisi\\303\\263n.md"');
     assert.match(unread(accents, [toolResult('ok')]), /docs\/revisión\.md \(3 changed/);
@@ -308,6 +316,7 @@ test('without a record, or without the changes, there is no proof', () => {
     const diff = diffOf('src/app.js', patch);
     assert.match(unread(diff, []), /no proof/);
     assert.match(unread(diff, undefined, { executionFile: '/does/not/exist.json' }), /no proof/);
+    assert.match(unread('', [toolResult('ok')]), /no proof.*empty/);
     // When GitHub cannot give the diff, nobody can say that it was read.
     const large = runCheck([claudeComment(summary)], { diff: null, record: [toolResult(diff)] });
     assert.notEqual(large.status, 0);
@@ -318,5 +327,7 @@ test('the prompt and the script leave out the same files', () => {
     const prompt = readFileSync(workflow, 'utf8').replace(/\s+/g, ' ');
     assert.match(prompt, /Only for a lock file, a \.min\.js or \.min\.css file, FinanceDomain\.js, or a file in a folder named Generated, follow step 3/);
     assert.match(prompt, /means only the files that step 1 sends here\. Any other generated file is read like the rest/);
+    assert.match(prompt, /a line that Read cannot show does not make the review incomplete/);
+    assert.match(prompt, /Give each one the path of the saved diff/);
     assert.match(prompt, /also a project\.pbxproj or another generated file/);
 });

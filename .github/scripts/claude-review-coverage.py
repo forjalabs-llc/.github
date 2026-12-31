@@ -17,9 +17,11 @@ from collections import defaultdict
 # The same list as step 1 of the prompt in claude-review.yml. Whatever is left out is named in the result.
 NOT_FOR_READING = re.compile(
     r'(^|/)(package-lock\.json|pnpm-lock\.yaml|Package\.resolved|FinanceDomain\.js)$|\.lock$|\.min\.(js|css)$|(^|/)Generated/')
-# In data, a line too long for Read is named and let through. In code it is not: something could hide there.
-DATA = re.compile(r'\.(json|geojson|xcstrings|csv|tsv|svg|map|txt|html)$')
-CODE = re.compile(r'\.(swift|m|mm|h|c|cc|cpp|rs|go|java|kt|js|jsx|mjs|cjs|ts|tsx|py|rb|php|sh|bash|zsh|sql|ya?ml|toml|plist|pbxproj)$')
+# A line too long for Read, or a file that Git takes for binary: in code it fails, because something could hide there.
+# In anything else it is named and let through.
+CODE = re.compile(r'\.(swift|m|mm|h|c|cc|cpp|rs|go|java|kt|js|jsx|mjs|cjs|ts|tsx|py|rb|php|sh|bash|zsh|sql|ya?ml|toml|plist|pbxproj'
+                  r'|entitlements|strings|xcconfig|html|svg)$|(^|/)[^./]+$')
+MEDIA = re.compile(r'\.(png|jpe?g|gif|webp|heic|ico|icns|pdf|mp4|mov|m4a|mp3|wav|caf|ttf|otf|woff2?|car|zip|gz)$', re.I)
 UNREADABLE = 20000
 NUMBERED = re.compile(r'^\s*(\d+)(?:\t|→)(.*)$')
 HUNK = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
@@ -45,6 +47,8 @@ def parse(diff):
                 path = unquote(re.split(r' (?="?b/)', line)[-1])[2:]
             elif line.startswith('Binary files ') and CODE.search(path or ''):
                 required.setdefault(path, []).append([(index, '+', line, True)])  # code that Git takes for binary
+            elif line.startswith('Binary files ') and not MEDIA.search(path or ''):
+                left_out.append(f'{path} (binary)')
             elif start:
                 old_left, new_left = int(start[2] or 1), int(start[4] or 1)
                 if NOT_FOR_READING.search(path or ''):
@@ -63,7 +67,7 @@ def parse(diff):
         new_left -= sign != '-'
         if path in required:
             must = sign in ('+', '-') and bool(line[1:].strip())
-            if must and len(line) > UNREADABLE and DATA.search(path):
+            if must and len(line) > UNREADABLE and (sign == '-' or not CODE.search(path)):
                 must = False
                 name = f'{path} (a line of {len(line)} characters)'
                 left_out += [name] if name not in left_out else []
@@ -141,7 +145,7 @@ def missing(diff, messages):
         if folder and path.startswith(folder + os.sep):
             continue
         outputs.extend(segments(read))  # a long diff is saved to a file, and Claude reads that file in parts
-    # A huge line of data comes back cut: its beginning stands for it, so that the lines around it still match.
+    # A huge line comes back cut: its beginning stands for it, so that the lines around it still match.
     huge = {line[:200] for line in lines if len(line) > UNREADABLE}
     short = lambda some: [line[:200] if len(line) > 200 and line[:200] in huge else line for line in some]
     seen = {index for index in seen_in(short(lines), [short(output) for output in outputs]) if not lines[index].startswith('Binary files ')}
@@ -177,6 +181,8 @@ def main(args):
             messages = json.load(handle)
         if not isinstance(messages, list) or not messages:
             raise ValueError('the execution file has no messages')
+        if not diff.strip():
+            raise ValueError('the diff of the pull request is empty')
         total, left, left_out, hidden = missing(diff, messages)
     except (OSError, ValueError, IndexError, TypeError, KeyError, AttributeError) as error:
         print(f'There is no proof of what Claude read: {error!r}')
