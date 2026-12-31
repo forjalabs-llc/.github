@@ -87,7 +87,8 @@ jobs:
                  for the list of changed files, and the same command without --name-only for the changes.
               Count the changed files, and how many of them are binary (images and the like), which you cannot
               review. If the diff comes back cut, or saved to a file because it is long, read that
-              saved file with Read, in parts, until its end. Filtering the diff with Grep, or reading only its stat, is
+              saved file with Read, in parts, until its end. If Read fails on a part because one line is huge, read what is
+              before and after that line; do not give up the whole part. Filtering the diff with Grep, or reading only its stat, is
               not reading it. Opening the changed file with Read shows the lines it adds, but not the lines it
               removes: those are only in the diff. The working directory holds the pull request merged into its base.
               Use Glob to find CLAUDE.md files. A human-authored file you did not read counts as not reviewed. Do not
@@ -109,7 +110,8 @@ jobs:
                description, which say what the author intended. Documentation and tests are changed files: read them
                like any other human-authored non-binary file.
 
-               For the files that step 1 sends here (for example FinanceDomain.js, package-lock.json, or a file in a folder
+               In this prompt, generated, bundled, minified, and lock files means only the files that step 1 sends here.
+               Any other generated file is read like the rest. For the files that step 1 sends here (for example FinanceDomain.js, package-lock.json, or a file in a folder
                named Generated): do not attempt to read
                a minified bundle or a large lock file line by line. Verify that the pull request also changes the
                corresponding source or manifest file, and spot-check with Grep, or with the diff header or stat, that

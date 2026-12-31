@@ -17,6 +17,10 @@ from collections import defaultdict
 # The same list as step 1 of the prompt in claude-review.yml. Whatever is left out is named in the result.
 NOT_FOR_READING = re.compile(
     r'(^|/)(package-lock\.json|pnpm-lock\.yaml|Package\.resolved|FinanceDomain\.js)$|\.lock$|\.min\.(js|css)$|(^|/)Generated/')
+# In data, a line too long for Read is named and let through. In code it is not: something could hide there.
+DATA = re.compile(r'\.(json|geojson|xcstrings|csv|tsv|svg|map|txt|html)$')
+CODE = re.compile(r'\.(swift|m|mm|h|c|cc|cpp|rs|go|java|kt|js|jsx|mjs|cjs|ts|tsx|py|rb|php|sh|bash|zsh|sql|ya?ml|toml|plist|pbxproj)$')
+UNREADABLE = 20000
 NUMBERED = re.compile(r'^\s*(\d+)(?:\t|→)(.*)$')
 HUNK = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
 RUN = 3  # lines in a row that must match the diff
@@ -38,7 +42,9 @@ def parse(diff):
         if old_left <= 0 and new_left <= 0:
             start = HUNK.match(line)
             if line.startswith('diff --git '):
-                path = None
+                path = unquote(re.split(r' (?="?b/)', line)[-1])[2:]
+            elif line.startswith('Binary files ') and CODE.search(path or ''):
+                required.setdefault(path, []).append([(index, '+', line, True)])  # code that Git takes for binary
             elif start:
                 old_left, new_left = int(start[2] or 1), int(start[4] or 1)
                 if NOT_FOR_READING.search(path or ''):
@@ -56,7 +62,12 @@ def parse(diff):
         old_left -= sign != '+'
         new_left -= sign != '-'
         if path in required:
-            required[path][-1].append((index, sign, line[1:], sign in ('+', '-') and bool(line[1:].strip())))
+            must = sign in ('+', '-') and bool(line[1:].strip())
+            if must and len(line) > UNREADABLE and DATA.search(path):
+                must = False
+                name = f'{path} (a line of {len(line)} characters)'
+                left_out += [name] if name not in left_out else []
+            required[path][-1].append((index, sign, line[1:], must))
     return lines, required, left_out
 
 
@@ -130,10 +141,14 @@ def missing(diff, messages):
         if folder and path.startswith(folder + os.sep):
             continue
         outputs.extend(segments(read))  # a long diff is saved to a file, and Claude reads that file in parts
-    seen = seen_in(lines, outputs)
+    # A huge line of data comes back cut: its beginning stands for it, so that the lines around it still match.
+    huge = {line[:200] for line in lines if len(line) > UNREADABLE}
+    short = lambda some: [line[:200] if len(line) > 200 and line[:200] in huge else line for line in some]
+    seen = {index for index in seen_in(short(lines), [short(output) for output in outputs]) if not lines[index].startswith('Binary files ')}
     for path, read in opened.items():
         if not (folder and path.startswith(folder + os.sep)):  # when that file is the diff itself, the number is enough
-            seen.update(n - 1 for n, text in read.items() if 0 < n <= len(lines) and lines[n - 1] == text)
+            seen.update(n - 1 for n, text in read.items()
+                        if 0 < n <= len(lines) and lines[n - 1] == text and not text.startswith('Binary files '))
     # An added line can also be read in the changed file, together with the lines around it.
     for path, hunks in required.items():
         read = segments(opened.get(os.path.join(folder, path), {}))
@@ -141,12 +156,17 @@ def missing(diff, messages):
             after = [(index, text) for index, sign, text, _ in hunk if sign != '-']
             found = seen_in([text for _, text in after], read, min(RUN, len(after)) or 1)
             seen.update(after[place][0] for place in found)
+    # Its beginning is not enough in code.
+    seen -= {index for hunks in required.values() for hunk in hunks for index, _, _, must in hunk
+             if must and len(lines[index]) > UNREADABLE and not any(lines[index] in output for output in outputs)}
     unread = {}
     for path, hunks in required.items():
         count = sum(must and index not in seen for hunk in hunks for index, _, _, must in hunk)
         if count:
             unread[path] = count
-    return len(required), unread, left_out
+    hidden = any(must and index not in seen and (len(lines[index]) > UNREADABLE or lines[index].startswith('Binary files '))
+                 for hunks in required.values() for hunk in hunks for index, _, _, must in hunk)
+    return len(required), unread, left_out, hidden
 
 
 def main(args):
@@ -157,14 +177,16 @@ def main(args):
             messages = json.load(handle)
         if not isinstance(messages, list) or not messages:
             raise ValueError('the execution file has no messages')
-        total, left, left_out = missing(diff, messages)
+        total, left, left_out, hidden = missing(diff, messages)
     except (OSError, ValueError, IndexError, TypeError, KeyError, AttributeError) as error:
         print(f'There is no proof of what Claude read: {error!r}')
         return 1
     if left:
         print(f'Claude did not read all of {len(left)} of {total} files: '
               + ', '.join(f'{path} ({count} changed lines unread)' for path, count in list(left.items())[:20])
-              + (f' and {len(left) - 20} more' if len(left) > 20 else ''))
+              + (f' and {len(left) - 20} more' if len(left) > 20 else '')
+              + ('. In code, a line of more than 20000 characters, or a file that Git takes for binary, cannot be read:'
+                 ' write it so that it can.' if hidden else '.'))
         return 1
     if left_out:
         print('Not compared, nobody reads them line by line: ' + ', '.join(left_out))

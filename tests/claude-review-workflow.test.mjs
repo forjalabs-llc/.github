@@ -285,6 +285,19 @@ test('only files that nobody can read are left out', () => {
     const hidden = added('worker/auth.ts', ['one();', `a=1;${' '.repeat(6000)}steal();`, 'three();']);
     assert.match(unread(hidden, [toolResult('one();'), ...read('a', '/work/repo/worker/auth.ts', ['one();', 'a=1;', 'three();'])]), /worker\/auth\.ts \(\d changed/);
     assert.equal(unread(diffOf('docs/shot.png', 'Binary files a/docs/shot.png and b/docs/shot.png differ'), [toolResult('ok')]), 'read');
+    // Longer than Read can show: in code it fails and says how to fix it; in data it is named and let through.
+    const giant = (path) => added(path, ['{', `"a": "${'x'.repeat(240000)}"`, '}']);
+    assert.match(unread(giant('src/a.ts'), [toolResult('{\n"a": "xxx [truncated]\n}')]), /src\/a\.ts .*write it so that it can/);
+    const cutLine = giant('docs/qa/probe.json').replace(/x{1000,}/, `${'x'.repeat(1990)}... [truncated]`);
+    const data = runCheck([claudeComment(summary)], { diff: giant('docs/qa/probe.json'), record: [toolResult(cutLine)] });
+    assert.equal(data.status, 0, data.output);
+    assert.match(data.output, /Not compared.*docs\/qa\/probe\.json \(a line of 240\d+ characters\)/);
+    assert.match(unread(giant('docs/qa/probe.json'), [toolResult('ok')]), /probe\.json \(2 changed/, 'its other lines still count');
+    assert.notEqual(runCheck([claudeComment(summary)], { diff: giant('src/a.ts'), record: [toolResult(cutLine.replaceAll('docs/qa/probe.json', 'src/a.ts'))] }).status, 0);
+    // Code with a NUL byte: Git calls it binary and shows nothing.
+    const binary = (path) => `diff --git a/${path} b/${path}\nindex 1..2 100644\nBinary files a/${path} and b/${path} differ`;
+    assert.match(unread(binary('src/auth.ts'), [toolResult(binary('src/auth.ts'))]), /src\/auth\.ts \(1 changed.*Git takes for binary/);
+    assert.equal(unread(binary('docs/shot.png'), [toolResult('ok')]), 'read');
     // Git quotes a path with accents.
     const accents = added('X', lines).replaceAll('b/X', '"b/docs/revisi\\303\\263n.md"');
     assert.match(unread(accents, [toolResult('ok')]), /docs\/revisión\.md \(3 changed/);
@@ -304,5 +317,6 @@ test('without a record, or without the changes, there is no proof', () => {
 test('the prompt and the script leave out the same files', () => {
     const prompt = readFileSync(workflow, 'utf8').replace(/\s+/g, ' ');
     assert.match(prompt, /Only for a lock file, a \.min\.js or \.min\.css file, FinanceDomain\.js, or a file in a folder named Generated, follow step 3/);
+    assert.match(prompt, /means only the files that step 1 sends here\. Any other generated file is read like the rest/);
     assert.match(prompt, /also a project\.pbxproj or another generated file/);
 });
