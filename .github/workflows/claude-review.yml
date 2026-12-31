@@ -92,8 +92,9 @@ jobs:
               removes: those are only in the diff. The working directory holds the pull request merged into its base.
               Use Glob to find CLAUDE.md files. A human-authored file you did not read counts as not reviewed. Do not
               skip docs/, tests, removed files, or generated files because the pull request is large. Only for a
-              minified bundle, a lock file, or a file in a folder named Generated, follow step 3 instead of reading it
-              line by line; read the changes of any other generated file too.
+              lock file, a .min.js or .min.css file, FinanceDomain.js, or a file in a folder named Generated, follow
+              step 3 instead of reading it line by line. Read the changes of every other file, also a project.pbxproj
+              or another generated file: code can hide there.
               After you finish, a script compares the text of every changed line with what came back to you and to
               your subagents. The check fails if a line is missing, whatever the summary says.
               If headRefOid is not the HEAD COMMIT above, the pull request changed after this review started: go
@@ -108,8 +109,8 @@ jobs:
                description, which say what the author intended. Documentation and tests are changed files: read them
                like any other human-authored non-binary file.
 
-               For a generated, bundled, or minified file, or a lock file (for example a minified .js bundle such as
-               FinanceDomain.js, package-lock.json, or a generated localization or code file): do not attempt to read
+               For the files that step 1 sends here (for example FinanceDomain.js, package-lock.json, or a file in a folder
+               named Generated): do not attempt to read
                a minified bundle or a large lock file line by line. Verify that the pull request also changes the
                corresponding source or manifest file, and spot-check with Grep, or with the diff header or stat, that
                the expected new symbols, keys, or dependency entries are present. Confirm that the generated,

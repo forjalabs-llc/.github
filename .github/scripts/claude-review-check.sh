@@ -81,15 +81,10 @@ fi
 # Until here everything is what Claude says it did. This is what the record shows it did.
 proof="$(mktemp -d)"
 trap 'rm -rf "$proof"' EXIT
-changes=("$proof/changes.diff")
 if ! gh pr diff "$PR" --repo "$REPO" > "$proof/changes.diff"; then
-    # GitHub gives no diff of a very large pull request: use the list of files.
-    changes=(--files "$proof/files.json")
-    if ! gh api --paginate --slurp "repos/${REPO}/pulls/${PR}/files?per_page=100" > "$proof/files.json"; then
-        fail "Could not read the changes of pull request #${PR}, so there is no proof that Claude read them."
-    fi
+    fail "GitHub did not give the diff of pull request #${PR}, so there is no proof that Claude read it. If the pull request is too large for GitHub to show its diff, nobody can review it whole: split it."
 fi
-if ! coverage="$(python3 "$(dirname "$0")/claude-review-coverage.py" "${changes[@]}" "${EXECUTION_FILE:-}")"; then
+if ! coverage="$(python3 "$(dirname "$0")/claude-review-coverage.py" "$proof/changes.diff" "${EXECUTION_FILE:-}")"; then
     fail "${coverage:-There is no proof of what Claude read.} Its summary for commit ${HEAD_SHA} says the review is complete. Run the review again."
 fi
 echo "$coverage"

@@ -24,7 +24,7 @@ Resultado: Sin hallazgos.`;
 function runCheck(comments, {
     started = since,
     head = sha,
-    files = [{ filename: 'src/app.js', status: 'modified', additions: 1, deletions: 0, patch }],
+    files = [{ filename: 'src/app.js' }],
     diff = diffOf('src/app.js', patch),
     executionFile,
     // With a comment Claude did run: by default it read the whole diff.
@@ -43,7 +43,7 @@ function runCheck(comments, {
 if [[ "$1 $2" == "pr diff" ]]; then
   ${diff === null ? 'echo "HTTP 406: too large" >&2; exit 1' : `cat "${diffFixture}"`}
 elif [[ "$*" == *"/pulls/"*"/files"* ]]; then
-  if [[ "$*" == *--slurp* ]]; then echo "[$(cat "${filesFixture}")]"; else cat "${filesFixture}"; fi
+  cat "${filesFixture}"
 else
   cat "${commentsFixture}"
 fi
@@ -198,7 +198,7 @@ const removed = (path, lines) => diffOf(path, `@@ -1,${lines.length} +0,0 @@\n${
 const unread = (diff, record, options = {}) => {
     const run = runCheck([claudeComment(summary)], { diff, record, ...options });
     if (run.status === 0) return 'read';
-    return run.output.match(/::error::(.*?) Its summary/s)?.[1] ?? run.output;
+    return run.output.match(/::error::(.*?)(?: Its summary|$)/s)?.[1] ?? run.output;
 };
 
 test('a complete summary is not enough: every changed line must have come back to Claude', () => {
@@ -224,6 +224,11 @@ test('added lines can be read in the file itself, but only in that file', () => 
     assert.match(unread(diff, read('a', '/work/repo/src/long.js', lines.slice(0, 40))), /40 changed/);
     // main moved the lines: the numbers are other, the text is the same.
     assert.equal(unread(diff, read('a', '/work/repo/src/long.js', lines, 21)), 'read');
+    // A line that is also somewhere else in the file has to be read where it was added.
+    const deletion = diffOf('src/admin.js', '@@ -500,2 +500,3 @@\n function deleteAll() {\n+    return true;\n     check();');
+    const top = ['function ping() {', '    return true;', '}'];
+    assert.match(unread(deletion, read('a', '/work/repo/src/admin.js', top)), /src\/admin\.js \(1 changed/);
+    assert.equal(unread(deletion, read('a', '/work/repo/src/admin.js', ['function deleteAll() {', '    return true;', '    check();'], 500)), 'read');
     // The same name in another folder, with other content.
     assert.match(unread(diff, read('a', '/work/repo/ios/src/long.js', code(1, 80, 'other'))), /80 changed/);
     assert.match(unread(added('README.md', ['# One', 'two', 'three']), read('a', '/work/repo/ios/README.md', ['# Other', 'x', 'y'])), /README\.md/);
@@ -253,19 +258,32 @@ test('a long diff saved to a file is read in parts, also by several subagents', 
     const part = (n, from, to) => read(`r${n}`, `/tmp/copy${n}/tool-results/x.txt`, lines.slice(from, to), from + 1, agent(n));
     assert.equal(unread(diff, [...part(1, 0, 70), ...part(2, 70, lines.length)]), 'read');
     assert.match(unread(diff, [...part(1, 0, 70), ...part(2, 71, lines.length)]), /src\/two\.js \(1 changed lines unread\)/);
+    // The last part can be one line long, in the same copy or in another.
+    assert.equal(unread(diff, [...part(1, 0, lines.length - 1), ...part(1, lines.length - 1, lines.length)]), 'read');
+    assert.equal(unread(diff, [...part(1, 0, lines.length - 1), ...part(2, lines.length - 1, lines.length)]), 'read');
+    // Many equal pieces, cut anywhere.
+    const equal = removed('data.json', Array.from({ length: 1600 }, () => ['{', '"a": 1', '},']).flat()).split('\n');
+    const piece = (n, from, to) => read(`q${n}`, '/tmp/tool-results/y.txt', equal.slice(from, to), from + 1);
+    assert.equal(unread(equal.join('\n'), [...piece(1, 0, 2503), ...piece(2, 2503, equal.length)]), 'read');
+    // Read shows a file with Windows line ends without them.
+    const windows = removed('a.cs', code(1, 5)).replace(/^(-const.*)$/gm, '$1\r');
+    assert.equal(unread(windows, read('w', '/tmp/tool-results/z.txt', windows.replaceAll('\r', '').split('\n'))), 'read');
 });
 
 test('only files that nobody can read are left out', () => {
     const lines = ['one();', 'two();', 'three();'];
-    for (const path of ['package-lock.json', 'web/app.min.js', 'ios/Shared/Generated/MessageKey.swift']) {
-        assert.equal(unread(added(path, lines), [toolResult('ok')]), 'read', path);
+    for (const path of ['package-lock.json', 'web/app.min.js', 'ios/Shared/Generated/MessageKey.swift', 'ios/MeQueda/Resources/FinanceDomain.js']) {
+        const run = runCheck([claudeComment(summary)], { diff: added(path, lines), record: [toolResult('ok')] });
+        assert.equal(run.status, 0, path);
+        assert.match(run.output, new RegExp(`Not compared, nobody reads them line by line: ${path}`));
     }
-    for (const path of ['scripts/check-generated.py', 'docs/plan.md', 'tests/a.test.ts', 'ios/Resources/Notices.json']) {
+    for (const path of ['scripts/check-generated.py', 'docs/plan.md', 'tests/a.test.ts', 'ios/Resources/Notices.json', 'App.xcodeproj/project.pbxproj',
+        'worker/generated/auth.ts', 'src/x.generated.ts', 'web/app.min.php']) {
         assert.match(unread(added(path, lines), [toolResult('ok')]), /3 changed/, path);
     }
-    // A bundled line is left out by itself; the rest of the file is not.
-    const bundled = added('worker/auth.ts', ['one();', 'x'.repeat(6000), 'three();']);
-    assert.match(unread(bundled, [toolResult('ok')]), /worker\/auth\.ts \(2 changed/);
+    // A very long line in normal code can hide something: it is never left out.
+    const hidden = added('worker/auth.ts', ['one();', `a=1;${' '.repeat(6000)}steal();`, 'three();']);
+    assert.match(unread(hidden, [toolResult('one();'), ...read('a', '/work/repo/worker/auth.ts', ['one();', 'a=1;', 'three();'])]), /worker\/auth\.ts \(\d changed/);
     assert.equal(unread(diffOf('docs/shot.png', 'Binary files a/docs/shot.png and b/docs/shot.png differ'), [toolResult('ok')]), 'read');
     // Git quotes a path with accents.
     const accents = added('X', lines).replaceAll('b/X', '"b/docs/revisi\\303\\263n.md"');
@@ -277,10 +295,14 @@ test('without a record, or without the changes, there is no proof', () => {
     const diff = diffOf('src/app.js', patch);
     assert.match(unread(diff, []), /no proof/);
     assert.match(unread(diff, undefined, { executionFile: '/does/not/exist.json' }), /no proof/);
-    // GitHub gives no diff of a very large pull request: the list of files is used.
-    const files = [{ filename: 'src/app.js', status: 'modified', additions: 1, deletions: 0, patch },
-        { filename: 'docs/plan.md', status: 'added', additions: 80, deletions: 0 }];
-    assert.match(unread(null, [toolResult(diff)], { files }), /docs\/plan\.md \(80 changed/);
-    assert.equal(unread(null, [toolResult(diff), ...read('a', '/work/repo/docs/plan.md', code(1, 80))], { files }), 'read');
-    assert.match(unread(null, [toolResult('ok')], { files: files.slice(0, 1) }), /src\/app\.js/);
+    // When GitHub cannot give the diff, nobody can say that it was read.
+    const large = runCheck([claudeComment(summary)], { diff: null, record: [toolResult(diff)] });
+    assert.notEqual(large.status, 0);
+    assert.match(large.output, /split it/);
+});
+
+test('the prompt and the script leave out the same files', () => {
+    const prompt = readFileSync(workflow, 'utf8').replace(/\s+/g, ' ');
+    assert.match(prompt, /Only for a lock file, a \.min\.js or \.min\.css file, FinanceDomain\.js, or a file in a folder named Generated, follow step 3/);
+    assert.match(prompt, /also a project\.pbxproj or another generated file/);
 });
