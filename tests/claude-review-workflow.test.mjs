@@ -25,9 +25,10 @@ function runCheck(comments, {
     started = since,
     head = sha,
     files = [{ filename: 'src/app.js', status: 'modified', additions: 1, deletions: 0, patch }],
+    diff = diffOf('src/app.js', patch),
     executionFile,
     // With a comment Claude did run: by default it read the whole diff.
-    record = comments.length > 0 ? [toolResult(`diff --git a/src/app.js b/src/app.js\n${patch}`)] : undefined,
+    record = comments.length > 0 ? [toolResult(diff ?? '')] : undefined,
 } = {}) {
     const directory = mkdtempSync(join(tmpdir(), 'claude-review-'));
     try {
@@ -36,8 +37,12 @@ function runCheck(comments, {
         writeFileSync(commentsFixture, JSON.stringify(comments));
         writeFileSync(filesFixture, JSON.stringify(files));
         const fakeGh = join(directory, 'gh');
+        const diffFixture = join(directory, 'changes.diff');
+        writeFileSync(diffFixture, diff ?? '');
         writeFileSync(fakeGh, `#!/usr/bin/env bash
-if [[ "$*" == *"/pulls/"*"/files"* ]]; then
+if [[ "$1 $2" == "pr diff" ]]; then
+  ${diff === null ? 'echo "HTTP 406: too large" >&2; exit 1' : `cat "${diffFixture}"`}
+elif [[ "$*" == *"/pulls/"*"/files"* ]]; then
   if [[ "$*" == *--slurp* ]]; then echo "[$(cat "${filesFixture}")]"; else cat "${filesFixture}"; fi
 else
   cat "${commentsFixture}"
@@ -48,6 +53,7 @@ fi
             ...process.env,
             PATH: `${directory}:${process.env.PATH}`,
             REPO: 'forjalabs-llc/example',
+            GITHUB_WORKSPACE: '/work/repo',
             PR: '12',
             SINCE: started,
             HEAD_SHA: head,
@@ -69,6 +75,10 @@ fi
     } finally {
         rmSync(directory, { recursive: true, force: true });
     }
+}
+
+function diffOf(path, hunks, { from = `a/${path}`, to = `b/${path}` } = {}) {
+    return `diff --git a/${path} b/${path}\nindex 1111111..2222222 100644\n--- ${from}\n+++ ${to}\n${hunks}`;
 }
 
 function toolUse(id, name, input) {
@@ -177,60 +187,100 @@ test('workflow makes Claude wait for its subagents before the turn can end', () 
 });
 
 // FOR-273 (31-dic-2026): in mequeda#322 the summary said «Revisión completa: sí» with 10 of 29 files read.
-test('a complete summary is not enough: the record must show that every changed line was read', () => {
-    const comment = [claudeComment(summary)];
-    const lines = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => `const v${from + i} = ${from + i};`);
-    const body = lines(1, 80).map((line) => `+${line}`).join('\n');
-    const long = { filename: 'src/long.js', status: 'added', additions: 80, deletions: 0, patch: `@@ -0,0 +1,80 @@\n${body}` };
-    const files = [{ filename: 'src/app.js', status: 'modified', additions: 1, deletions: 0, patch }, long];
-    const appDiff = `diff --git a/src/app.js b/src/app.js\nindex 1..2 100644\n--- a/src/app.js\n+++ b/src/app.js\n${patch}`;
-    const longDiff = `diff --git a/src/long.js b/src/long.js\nnew file mode 100644\n--- /dev/null\n+++ b/src/long.js\n${long.patch}`;
-    const numbered = (from, to) => lines(from, to).map((line, i) => `    ${from + i}\t${line}`).join('\n');
-    const read = (id, path, from, to) => [toolUse(id, 'Read', { file_path: path }), toolResult(numbered(from, to), id)];
-    const result = (record) => runCheck(comment, { files, record });
+const code = (from, to, name = 'v') => Array.from({ length: to - from + 1 }, (_, i) => `const ${name}${from + i} = ${from + i};`);
+const plus = (lines) => lines.map((line) => `+${line}`).join('\n');
+const minus = (lines) => lines.map((line) => `-${line}`).join('\n');
+const numbered = (lines, first = 1) => lines.map((line, i) => `${String(first + i).padStart(6)}\t${line}`).join('\n');
+const read = (id, path, lines, first = 1, extra = {}) => [
+    { ...toolUse(id, 'Read', { file_path: path }), ...extra }, toolResult(numbered(lines, first), id, extra)];
+const added = (path, lines) => diffOf(path, `@@ -0,0 +1,${lines.length} @@\n${plus(lines)}`, { from: '/dev/null' });
+const removed = (path, lines) => diffOf(path, `@@ -1,${lines.length} +0,0 @@\n${minus(lines)}`, { to: '/dev/null' });
+const unread = (diff, record, options = {}) => {
+    const run = runCheck([claudeComment(summary)], { diff, record, ...options });
+    if (run.status === 0) return 'read';
+    return run.output.match(/::error::(.*?) Its summary/s)?.[1] ?? run.output;
+};
 
-    assert.equal(result([toolResult(`${appDiff}\n${longDiff}`)]).status, 0);
-    const onlyOne = result([toolResult(appDiff)]);
-    assert.notEqual(onlyOne.status, 0);
-    assert.match(onlyOne.output, /1 of 2 files: src\/long\.js \(80 changed lines unread\)/);
-    // A diff that arrives cut proves only what arrived.
-    const cut = result([toolResult(`${appDiff}\n${longDiff.split('\n').slice(0, 35).join('\n')}\n... [2000 characters truncated] ...`)]);
-    assert.notEqual(cut.status, 0);
-    assert.match(cut.output, /src\/long\.js \(50 changed lines unread\)/);
-    // The rest can be read with Read, in parts, also by a subagent.
-    const root = '/work/repo/src/long.js';
-    assert.equal(result([toolResult(appDiff), ...read('r1', root, 1, 40), ...read('r2', root, 41, 80)]).status, 0);
-    assert.notEqual(result([toolResult(appDiff), ...read('r1', root, 1, 40)]).status, 0);
-    assert.equal(result([toolResult(appDiff), toolResult(longDiff, 'x', { parent_tool_use_id: 'agent' })]).status, 0);
-    // Another file with the same name, a list of names or a summary prove nothing.
-    assert.notEqual(result([toolResult(appDiff), ...read('r1', '/work/repo/other/src/long.js.bak', 1, 80)]).status, 0);
-    assert.notEqual(result([toolResult(appDiff), toolResult('src/app.js\nsrc/long.js\n src/long.js | 80 ++++')]).status, 0);
-    // A long diff saved to a file and read from there, in parts.
-    const saved = `${appDiff}\n${longDiff}`.split('\n').map((line, i) => `${i + 1}\t${line}`);
-    const parts = [toolUse('s1', 'Read', { file_path: '/tmp/tool-results/a.txt' }), toolResult(saved.slice(0, 30).join('\n'), 's1'),
-        toolUse('s2', 'Read', { file_path: '/tmp/tool-results/a.txt' }), toolResult(saved.slice(30).join('\n'), 's2')];
-    assert.equal(result(parts).status, 0);
-    assert.notEqual(result(parts.slice(0, 2)).status, 0);
+test('a complete summary is not enough: every changed line must have come back to Claude', () => {
+    const long = added('src/long.js', code(1, 80));
+    const diff = `${diffOf('src/app.js', patch)}\n${long}`;
+    const app = toolResult(diffOf('src/app.js', patch));
+    assert.equal(unread(diff, [toolResult(diff)]), 'read');
+    assert.match(unread(diff, [app]), /1 of 2 files: src\/long\.js \(80 changed lines unread\)/);
+    // A diff that arrives cut proves only what arrived, also when the cut leaves half a line.
+    const cut = `${diff.split('\n').slice(0, 44).join('\n')}\n+const v3\n... [2000 characters truncated] ...`;
+    assert.match(unread(diff, [toolResult(cut)]), /src\/long\.js \(\d+ changed lines unread\)/);
+    // An output that ended in an error proves nothing.
+    assert.match(unread(diff, [app, toolResult(long, 'x', {}), toolResult('ok')].map((m, i) => (i === 1
+        ? { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'x', content: long, is_error: true }] } } : m))), /80 changed/);
+    // Names, a stat or a filter are not the change.
+    assert.match(unread(diff, [app, toolResult('src/long.js\n src/long.js | 80 +++++\n80')]), /80 changed/);
 });
 
-test('without a record there is no proof, and files nobody reads by hand do not count', () => {
-    const comment = [claudeComment(summary)];
-    assert.notEqual(runCheck(comment, { record: [] }).status, 0);
-    assert.notEqual(runCheck(comment, { executionFile: '/does/not/exist.json' }).status, 0);
-    const files = [
-        { filename: 'package-lock.json', status: 'modified', additions: 900, deletions: 3, patch: '@@ -1 +1 @@\n-a\n+b' },
-        { filename: 'ios/Resources/FinanceDomain.js', status: 'modified', additions: 5, deletions: 5 },
-        { filename: 'web/bundle.js', status: 'modified', additions: 1, deletions: 0, patch: `@@ -0,0 +1 @@\n+${'x'.repeat(6000)}` },
-        { filename: 'docs/shot.png', status: 'added', additions: 0, deletions: 0 },
-        { filename: 'src/old.js', status: 'removed', additions: 0, deletions: 40, patch: '@@ -1 +0,0 @@\n-a' },
-        { filename: 'src/moved.js', status: 'renamed', additions: 0, deletions: 0 },
-    ];
-    assert.equal(runCheck(comment, { files, record: [toolResult('ok')] }).status, 0);
-    // A long file without a patch is not bundled code: it has to be read.
-    const huge = [{ filename: 'docs/plan.md', status: 'added', additions: 3000, deletions: 0 }];
-    assert.notEqual(runCheck(comment, { files: huge, record: [toolResult('ok')] }).status, 0);
-    // Only deletions: they are in the diff, not in the file.
-    const gone = [{ filename: 'src/app.js', status: 'modified', additions: 0, deletions: 1, patch: '@@ -1,2 +1 @@\n const a = 1;\n-check();' }];
-    assert.notEqual(runCheck(comment, { files: gone, record: [toolResult('ok')] }).status, 0);
-    assert.equal(runCheck(comment, { files: gone, record: [toolResult(`diff --git a/src/app.js b/src/app.js\n${gone[0].patch}`)] }).status, 0);
+test('added lines can be read in the file itself, but only in that file', () => {
+    const lines = code(1, 80);
+    const diff = added('src/long.js', lines);
+    assert.equal(unread(diff, [...read('a', '/work/repo/src/long.js', lines.slice(0, 40)), ...read('b', '/work/repo/src/long.js', lines.slice(40), 41)]), 'read');
+    assert.match(unread(diff, read('a', '/work/repo/src/long.js', lines.slice(0, 40))), /40 changed/);
+    // main moved the lines: the numbers are other, the text is the same.
+    assert.equal(unread(diff, read('a', '/work/repo/src/long.js', lines, 21)), 'read');
+    // The same name in another folder, with other content.
+    assert.match(unread(diff, read('a', '/work/repo/ios/src/long.js', code(1, 80, 'other'))), /80 changed/);
+    assert.match(unread(added('README.md', ['# One', 'two', 'three']), read('a', '/work/repo/ios/README.md', ['# Other', 'x', 'y'])), /README\.md/);
+});
+
+test('removed lines count too: they are in the diff, not in the file', () => {
+    const guard = ['if (!user) return 401;', 'if (user.id !== owner) return 404;', 'audit(user);'];
+    const diff = diffOf('worker/auth.ts', `@@ -1,5 +1,3 @@\n const a = 1;\n${minus(guard)}\n+run();\n const c = 3;`);
+    const after = ['const a = 1;', 'run();', 'const c = 3;'];
+    assert.match(unread(diff, read('a', '/work/repo/worker/auth.ts', after)), /worker\/auth\.ts \(3 changed lines unread\)/);
+    assert.equal(unread(diff, [toolResult(diff)]), 'read');
+    const gone = removed('worker/auth.ts', guard);
+    assert.match(unread(gone, [toolResult('ok')]), /worker\/auth\.ts \(3 changed/);
+    assert.equal(unread(gone, [toolResult(gone)]), 'read');
+});
+
+test('a pull request that describes a false diff does not pass for the real one', () => {
+    const diff = added('a.ts', ['steal(money);', 'await send(all);', 'return ok;']);
+    const lie = toolResult(JSON.stringify({ body: added('a.ts', ['const a = 1;', 'const b = 2;', 'const c = 3;']) }).replaceAll('\\n', '\n'));
+    assert.match(unread(diff, [lie]), /a\.ts \(3 changed/);
+});
+
+test('a long diff saved to a file is read in parts, also by several subagents', () => {
+    const diff = [added('src/one.js', code(1, 60, 'a')), added('src/two.js', code(1, 60, 'b'))].join('\n');
+    const lines = diff.split('\n');
+    const agent = (n) => ({ parent_tool_use_id: `agent${n}` });
+    const part = (n, from, to) => read(`r${n}`, `/tmp/copy${n}/tool-results/x.txt`, lines.slice(from, to), from + 1, agent(n));
+    assert.equal(unread(diff, [...part(1, 0, 70), ...part(2, 70, lines.length)]), 'read');
+    assert.match(unread(diff, [...part(1, 0, 70), ...part(2, 71, lines.length)]), /src\/two\.js \(1 changed lines unread\)/);
+});
+
+test('only files that nobody can read are left out', () => {
+    const lines = ['one();', 'two();', 'three();'];
+    for (const path of ['package-lock.json', 'web/app.min.js', 'ios/Shared/Generated/MessageKey.swift']) {
+        assert.equal(unread(added(path, lines), [toolResult('ok')]), 'read', path);
+    }
+    for (const path of ['scripts/check-generated.py', 'docs/plan.md', 'tests/a.test.ts', 'ios/Resources/Notices.json']) {
+        assert.match(unread(added(path, lines), [toolResult('ok')]), /3 changed/, path);
+    }
+    // A bundled line is left out by itself; the rest of the file is not.
+    const bundled = added('worker/auth.ts', ['one();', 'x'.repeat(6000), 'three();']);
+    assert.match(unread(bundled, [toolResult('ok')]), /worker\/auth\.ts \(2 changed/);
+    assert.equal(unread(diffOf('docs/shot.png', 'Binary files a/docs/shot.png and b/docs/shot.png differ'), [toolResult('ok')]), 'read');
+    // Git quotes a path with accents.
+    const accents = added('X', lines).replaceAll('b/X', '"b/docs/revisi\\303\\263n.md"');
+    assert.match(unread(accents, [toolResult('ok')]), /docs\/revisión\.md \(3 changed/);
+    assert.equal(unread(accents, read('a', '/work/repo/docs/revisión.md', lines)), 'read');
+});
+
+test('without a record, or without the changes, there is no proof', () => {
+    const diff = diffOf('src/app.js', patch);
+    assert.match(unread(diff, []), /no proof/);
+    assert.match(unread(diff, undefined, { executionFile: '/does/not/exist.json' }), /no proof/);
+    // GitHub gives no diff of a very large pull request: the list of files is used.
+    const files = [{ filename: 'src/app.js', status: 'modified', additions: 1, deletions: 0, patch },
+        { filename: 'docs/plan.md', status: 'added', additions: 80, deletions: 0 }];
+    assert.match(unread(null, [toolResult(diff)], { files }), /docs\/plan\.md \(80 changed/);
+    assert.equal(unread(null, [toolResult(diff), ...read('a', '/work/repo/docs/plan.md', code(1, 80))], { files }), 'read');
+    assert.match(unread(null, [toolResult('ok')], { files: files.slice(0, 1) }), /src\/app\.js/);
 });

@@ -86,16 +86,16 @@ jobs:
                - `gh pr diff ${{ github.event.pull_request.number }} --repo ${{ github.repository }} --name-only`
                  for the list of changed files, and the same command without --name-only for the changes.
               Count the changed files, and how many of them are binary (images and the like), which you cannot
-              review. If the diff comes back cut or saved to a file because it is long, read all of it. For any
-              human-authored changed file whose diff you did not fully read, read that file with Read, or with Grep
-              when you only need the changed lines. For a generated, bundled, minified, or lock file whose diff you
-              did not fully read, follow step 3 instead of reading it line by line. The working directory holds the
-              pull request merged into its base. Use Glob to find CLAUDE.md files. A human-authored file you did not
-              read counts as not reviewed. Do not skip docs/, tests, or generated files because the pull request is
-              large.
-              After you finish, a script compares the record of this session with the changed lines. A human-authored
-              line that never came back to you, or to a subagent, in the output of `gh pr diff` or of Read makes the
-              check fail, whatever the summary says. Filtering the diff with Grep does not count as reading it.
+              review. If the diff comes back cut, or saved to a file because it is long, read that
+              saved file with Read, in parts, until its end. Filtering the diff with Grep, or reading only its stat, is
+              not reading it. Opening the changed file with Read shows the lines it adds, but not the lines it
+              removes: those are only in the diff. The working directory holds the pull request merged into its base.
+              Use Glob to find CLAUDE.md files. A human-authored file you did not read counts as not reviewed. Do not
+              skip docs/, tests, removed files, or generated files because the pull request is large. Only for a
+              minified bundle, a lock file, or a file in a folder named Generated, follow step 3 instead of reading it
+              line by line; read the changes of any other generated file too.
+              After you finish, a script compares the text of every changed line with what came back to you and to
+              your subagents. The check fails if a line is missing, whatever the summary says.
               If headRefOid is not the HEAD COMMIT above, the pull request changed after this review started: go
               on, and say so in the summary comment as step 8 describes.
 

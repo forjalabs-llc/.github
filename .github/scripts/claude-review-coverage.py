@@ -1,63 +1,74 @@
 #!/usr/bin/env python3
 """Fails when the execution record does not prove that Claude read every line the pull request changes (FOR-273).
 
-Usage: claude-review-coverage.py <pull request files, as GitHub's API lists them> <Claude's execution file>
+Usage: claude-review-coverage.py <diff of the pull request> <Claude's execution file>
+       claude-review-coverage.py --files <files, as GitHub's API lists them> <Claude's execution file>
 
 The summary comment only says what Claude claims: in mequeda#322 it said the review was complete with 10 of 29 files read.
-Here a changed line counts as read when it came back to Claude, or to one of its subagents, in the output of
-`gh pr diff` or of the Read tool. A diff that arrives cut proves only the lines that arrived.
+Here a changed line counts as read when its text came back to Claude, or to one of its subagents, next to the lines
+that surround it in the diff. An added line also counts when Claude opened that exact file and the line was there.
+Paths and line numbers prove nothing by themselves: only the text that arrived does.
 """
 import json
+import os
 import re
 import sys
+from collections import Counter, defaultdict
 
 NOT_FOR_READING = re.compile(
-    r'(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Package\.resolved|project\.pbxproj)$|\.lock$|\.min\.\w+$|[Gg]enerated')
+    r'(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Package\.resolved|project\.pbxproj)$|\.lock$|\.min\.\w+$'
+    r'|(^|/)[Gg]enerated/|\.generated\.\w+$')
 NUMBERED = re.compile(r'^\s*(\d+)(?:\t|→)(.*)$')
 HUNK = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
-BUNDLED_LINE = 5000
-BUNDLED_CHANGE = 50
+BUNDLED_LINE = 5000  # nobody reads a line this long: bundled code
+RUN = 3  # lines in a row that must match the diff
 
 
-def hunk_lines(lines):
-    """Added and deleted line numbers in the hunks of one file. Counts only the lines that are really there."""
-    added, deleted = set(), set()
-    old = new = old_left = new_left = 0
-    for line in lines:
-        start = HUNK.match(line)
-        if start:
-            old, new = int(start[1]), int(start[3])
-            old_left, new_left = int(start[2] or 1), int(start[4] or 1)
-        elif old_left <= 0 and new_left <= 0:
+def unquote(path):
+    """Git writes a path with accents between quotes, as octal bytes."""
+    if not path.startswith('"'):
+        return path
+    raw = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), path.strip('"'))
+    return re.sub(r'\\(.)', r'\1', raw).encode('latin-1', 'replace').decode('utf-8', 'replace')
+
+
+def parse(diff):
+    """The lines of the diff, and for each changed line that somebody must read, (index, file, sign, text)."""
+    lines = diff.split('\n')
+    required, path, old_left, new_left = [], None, 0, 0
+    for index, line in enumerate(lines):
+        if old_left <= 0 and new_left <= 0:
+            if line.startswith('diff --git '):
+                path = None
+            elif line.startswith(('--- ', '+++ ')):
+                name = unquote(line[4:].rstrip('\t'))
+                if name != '/dev/null':  # the new name wins; a deleted file only has the old one
+                    path = name[2:]
+            else:
+                start = HUNK.match(line)
+                if start:
+                    old_left, new_left = int(start[2] or 1), int(start[4] or 1)
             continue
-        elif line.startswith('+'):
-            added.add(new)
-            new, new_left = new + 1, new_left - 1
-        elif line.startswith('-'):
-            deleted.add(old)
-            old, old_left = old + 1, old_left - 1
-        elif line.startswith(' ') or line == '':
-            old, new, old_left, new_left = old + 1, new + 1, old_left - 1, new_left - 1
-        elif not line.startswith('\\'):
-            old_left = new_left = 0  # not a diff any more: the output was cut here
-    return added, deleted
+        sign = line[:1]
+        if sign == '\\':
+            continue
+        old_left -= sign != '+'
+        new_left -= sign != '-'
+        if sign in ('+', '-') and line[1:].strip() and len(line) <= BUNDLED_LINE and path and not NOT_FOR_READING.search(path):
+            required.append((index, path, sign, line[1:].rstrip('\r')))
+    return lines, required
 
 
-def to_read(files):
-    """{path: (added lines, deleted lines, how many lines changed)} of every file a person would read."""
-    wanted = {}
-    for file in files:
-        changed = file.get('additions', 0) + file.get('deletions', 0)
-        patch = file.get('patch')
-        if file.get('status') == 'removed' or not changed or NOT_FOR_READING.search(file['filename']):
-            continue
-        if patch is None and changed <= BUNDLED_CHANGE:
-            continue  # GitHub leaves out the patch of a few lines only when they are huge: bundled code
-        if patch and max(map(len, patch.split('\n'))) > BUNDLED_LINE:
-            continue
-        added, deleted = hunk_lines(patch.split('\n')) if patch else (set(), set())
-        wanted[file['filename']] = (added, deleted, changed)
-    return wanted
+def from_files(pages):
+    """A diff made from the API's list of files, for a pull request too big for GitHub to give its diff."""
+    text, without = [], {}
+    for file in (file for page in pages for file in page):
+        if file.get('patch'):
+            name = file['filename']
+            text += [f'diff --git a/{name} b/{name}', f'--- a/{name}', f'+++ b/{name}', *file['patch'].split('\n')]
+        elif file.get('additions', 0) + file.get('deletions', 0) and not NOT_FOR_READING.search(file['filename']):
+            without[file['filename']] = file.get('additions', 0)
+    return '\n'.join(text), without
 
 
 def text_of(content):
@@ -66,81 +77,100 @@ def text_of(content):
     return '\n'.join(part.get('text', '') for part in content or [] if isinstance(part, dict))
 
 
-def read_lines(messages):
-    """What came back to Claude: lines of each file it opened, and every diff it received."""
-    opened, asked, diffs = {}, {}, []
+def arrived(messages):
+    """Every tool output that came back, as lists of lines, and the lines of each file opened with Read."""
+    asked, outputs, opened, folder = {}, [], defaultdict(dict), os.environ.get('GITHUB_WORKSPACE', '')
     for message in messages:
-        content = (message.get('message') or {}).get('content') if isinstance(message, dict) else None
+        if not isinstance(message, dict):
+            continue
+        if message.get('type') == 'system' and message.get('cwd'):
+            folder = message['cwd']
+        content = message['message'].get('content') if isinstance(message.get('message'), dict) else None
         for part in content if isinstance(content, list) else []:
+            if not isinstance(part, dict):
+                continue
             if part.get('type') == 'tool_use' and part.get('name') == 'Read':
                 asked[part.get('id')] = str((part.get('input') or {}).get('file_path', ''))
             elif part.get('type') == 'tool_result' and not part.get('is_error'):
-                text = text_of(part.get('content'))
+                lines = text_of(part.get('content')).split('\n')
                 path = asked.get(part.get('tool_use_id'))
                 if path is None:
-                    diffs.append(text.split('\n'))
+                    outputs.append(lines)
                     continue
-                lines = opened.setdefault(path, {})
-                for line in text.split('\n'):
-                    numbered = NUMBERED.match(line)
-                    if numbered:
-                        lines[int(numbered[1])] = numbered[2]
-    # A long diff is saved to a file, and Claude reads that file in parts.
-    diffs.extend([lines.get(n, '\0') for n in range(1, max(lines) + 1)] for lines in opened.values()
-                 if any(line.startswith('diff --git ') for line in lines.values()))
-    return opened, diffs
+                numbered = [(int(m[1]), m[2]) for m in map(NUMBERED.match, lines) if m]
+                outputs.append([line for _, line in numbered])
+                opened[os.path.realpath(os.path.join(folder, path))].update(numbered)
+    return outputs, opened, folder
 
 
-def missing(files, messages):
-    wanted = to_read(files)
-    opened, diffs = read_lines(messages)
-    seen = {path: (set(), set()) for path in wanted}
-    for lines in diffs:
-        starts = [i for i, line in enumerate(lines) if line.startswith('diff --git ')] + [len(lines)]
-        for start, end in zip(starts, starts[1:]):
-            path = next((p for p in wanted if lines[start].endswith(' b/' + p)), None)
-            if path:
-                added, deleted = hunk_lines(lines[start + 1:end])
-                seen[path][0].update(added)
-                seen[path][1].update(deleted)
-    result = []
-    for path, (added, deleted, changed) in wanted.items():
-        whole = set()
-        for name, lines in opened.items():
-            if name == path or name.endswith('/' + path):
-                whole |= set(lines)
-        got_added, got_deleted = seen[path]
-        if not added and not deleted:  # GitHub gave no patch: compare how much was read
-            left = max(0, changed - max(len(whole), len(got_added) + len(got_deleted)))
-        else:
-            left = len(added - got_added - whole)
-            if not added:
-                left = len(deleted - got_deleted)
-        if left:
-            result.append((path, left))
-    return wanted, result
+def seen_in(lines, outputs):
+    """Which lines of the diff came back, in runs of at least RUN lines that are the same and in the same order."""
+    places = defaultdict(list)
+    for index in range(len(lines) - RUN + 1):
+        places[tuple(lines[index:index + RUN])].append(index)
+    seen = set()
+    for output in outputs:
+        at = 0
+        while at <= len(output) - RUN:
+            best, start = 0, None
+            for place in places.get(tuple(output[at:at + RUN]), [])[:500]:
+                length = RUN
+                while at + length < len(output) and place + length < len(lines) and output[at + length] == lines[place + length]:
+                    length += 1
+                new = place not in seen
+                if length > best or (length == best and new and start in seen):
+                    best, start = length, place
+            seen.update(range(start, start + best) if best else ())
+            at += best or 1
+    return seen
 
 
-def main():
+def missing(diff, messages, without=None):
+    lines, required = parse(diff)
+    outputs, opened, folder = arrived(messages)
+    seen = seen_in(lines, outputs)
+    unread = defaultdict(Counter)
+    for index, path, sign, text in required:
+        if index not in seen:
+            unread[path][sign, text] += 1
+    result = {}
+    for path, left in unread.items():
+        whole = Counter(('+', text.rstrip('\r')) for text in opened.get(os.path.realpath(os.path.join(folder, path)), {}).values())
+        count = sum((left - whole).values())
+        if count:
+            result[path] = count
+    for path, added in (without or {}).items():
+        left = added - len(opened.get(os.path.realpath(os.path.join(folder, path)), {}))
+        if left > 0 or not added:
+            result[path] = max(left, 1)
+    return len({path for _, path, _, _ in required} | set(without or {})), result
+
+
+def main(args):
     try:
-        with open(sys.argv[1], encoding='utf-8') as handle:
-            files = [file for page in json.load(handle) for file in page]
-        with open(sys.argv[2], encoding='utf-8') as handle:
+        without = None
+        if args[0] == '--files':
+            with open(args[1], encoding='utf-8') as handle:
+                diff, without = from_files(json.load(handle))
+        else:
+            with open(args[0], encoding='utf-8', errors='replace', newline='\n') as handle:
+                diff = handle.read()
+        with open(args[-1], encoding='utf-8') as handle:
             messages = json.load(handle)
         if not isinstance(messages, list) or not messages:
             raise ValueError('the execution file has no messages')
-    except (OSError, ValueError, IndexError, TypeError) as error:
-        print(f'There is no proof of what Claude read: {error}')
+        total, left = missing(diff, messages, without)
+    except (OSError, ValueError, IndexError, TypeError, KeyError, AttributeError) as error:
+        print(f'There is no proof of what Claude read: {error!r}')
         return 1
-    wanted, left = missing(files, messages)
     if left:
-        print(f'Claude did not read all of {len(left)} of {len(wanted)} files: '
-              + ', '.join(f'{path} ({count} changed lines unread)' for path, count in left[:20])
+        print(f'Claude did not read all of {len(left)} of {total} files: '
+              + ', '.join(f'{path} ({count} changed lines unread)' for path, count in list(left.items())[:20])
               + (f' and {len(left) - 20} more' if len(left) > 20 else ''))
         return 1
-    print(f'The record shows that Claude read every changed line of {len(wanted)} files.')
+    print(f'The record shows that Claude read every changed line of {total} files.')
     return 0
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
